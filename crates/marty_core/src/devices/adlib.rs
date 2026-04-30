@@ -47,6 +47,7 @@ pub struct AdLibCard {
     pub sender: Sender<AudioSample>,
     pub in_buf: [i16; 2],
     pub out_buf: [i16; SAMPLE_BUF_LEN * 2],
+    pub out_buf_frames: usize,
     pub sample_accum: usize,
     pub sample_accum_second: usize,
     pub samples_per_second: usize,
@@ -56,6 +57,35 @@ pub struct AdLibCard {
 }
 
 impl AdLibCard {
+    fn flush_generated_samples(&mut self, mut frames: usize) {
+        while frames > 0 {
+            let frames_free = SAMPLE_BUF_LEN - self.out_buf_frames;
+            let gen_frames = frames.min(frames_free);
+
+            let sample_start = self.out_buf_frames * 2;
+            let sample_end = sample_start + (gen_frames * 2);
+
+            if let Err(err) = self.opl3.generate_samples(&mut self.out_buf[sample_start..sample_end]) {
+                log::error!("Error generating OPL samples: {:?}", err);
+                return;
+            }
+
+            self.out_buf_frames += gen_frames;
+
+            if self.out_buf_frames == SAMPLE_BUF_LEN {
+                for s in self.out_buf.chunks_exact(2) {
+                    let samp0 = if s[0] == -1 { 0 } else { s[0] };
+                    let samp1 = if s[1] == -1 { 0 } else { s[1] };
+                    self.sender.send(samp0 as f32 / i16::MAX as f32).unwrap();
+                    self.sender.send(samp1 as f32 / i16::MAX as f32).unwrap();
+                }
+                self.out_buf_frames = 0;
+            }
+
+            frames -= gen_frames;
+        }
+    }
+
     pub fn new(io_base: u16, sample_rate: u32, sender: Sender<AudioSample>) -> Self {
         log::debug!("Creating Opl3Device with sample rate {}", sample_rate);
         let opl3 = Opl3Device::new(sample_rate);
@@ -65,6 +95,7 @@ impl AdLibCard {
             sender,
             in_buf: [0; 2],
             out_buf: [0; SAMPLE_BUF_LEN * 2],
+            out_buf_frames: 0,
             sample_accum: 0,
             sample_accum_second: 0,
             samples_per_second: 0,
@@ -91,20 +122,13 @@ impl SoundDevice for AdLibCard {
             //log::debug!("Adlib samples per second: {}", self.samples_per_second);
         }
 
-        while self.sample_accum >= SAMPLE_BUF_LEN {
-            //log::debug!("Reached {} samples in {}", self.sample_accum, self.usec_accum);
-            self.sample_accum -= SAMPLE_BUF_LEN;
-            self.usec_accum = 0.0;
-
-            _ = self.opl3.generate_samples(&mut self.out_buf);
-
-            for s in self.out_buf.chunks_exact(2) {
-                let samp0 = if s[0] == -1 { 0 } else { s[0] };
-                let samp1 = if s[1] == -1 { 0 } else { s[1] };
-                self.sender.send(samp0 as f32 / i16::MAX as f32).unwrap();
-                self.sender.send(samp1 as f32 / i16::MAX as f32).unwrap();
-            }
+        if samples_run > 0 {
+            // Generate samples immediately for the elapsed interval.
+            self.flush_generated_samples(samples_run);
         }
+
+        self.sample_accum = 0;
+        self.usec_accum = 0.0;
     }
 }
 
